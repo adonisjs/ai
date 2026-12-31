@@ -27,7 +27,9 @@ import type { AgentResult, ChatRunOptions } from '../types.ts'
  * Internal low-level runner thinly wrapping TanStack AI's `chat()` activity.
  */
 export class ChatRunner {
-  /** Underlying TanStack AI text adapter */
+  /**
+   * Underlying TanStack AI text adapter
+   */
   #adapter: AnyTextAdapter
 
   /**
@@ -39,6 +41,9 @@ export class ChatRunner {
    * ```
    */
   constructor(adapter: AnyTextAdapter) {
+    /**
+     * Reject a missing adapter eagerly before any chat call is attempted
+     */
     if (!adapter) {
       throw new InvalidArgumentsException('Invalid chat runner config. Missing "adapter" instance')
     }
@@ -49,7 +54,7 @@ export class ChatRunner {
   /**
    * Executes a non-streaming chat run and resolves to an AgentResult.
    *
-   * @param options - Messages, limits, and cancellation options for the run
+   * @param options - Messages, model options, and cancellation options for the run
    *
    * @example
    * ```ts
@@ -57,45 +62,13 @@ export class ChatRunner {
    * ```
    */
   run(options: ChatRunOptions): Promise<AgentResult> {
-    const run = this.#prepareRun(options)
-
-    debug('running chat on "%s" with model "%s" (runId: %s)', run.provider, run.model, run.runId)
-
-    const execute = async (): Promise<AgentResult> => {
-      try {
-        options.signal?.throwIfAborted()
-
-        const res = await chat({ ...run.chatOptions, middleware: [run.middleware], stream: false })
-        if (!run.state.text && res.text) {
-          run.state.text = res.text
-        }
-
-        return run.toResult()
-      } catch (error) {
-        throw this.#wrapError(error, run.provider, run.isAborted())
-      } finally {
-        run.dispose()
-      }
-    }
-
-    if (aiModelCall.hasSubscribers) {
-      return aiModelCall.tracePromise(execute, {
-        operation: 'chat',
-        runId: run.runId,
-        threadId: run.threadId,
-        provider: run.provider,
-        model: run.model,
-        streaming: false,
-      })
-    }
-
-    return execute()
+    return this.#start(options, 'run').result()
   }
 
   /**
    * Executes a streaming chat run and returns an AiStream handle.
    *
-   * @param options - Messages, limits, and cancellation options for the run
+   * @param options - Messages, model options, and cancellation options for the run
    *
    * @example
    * ```ts
@@ -103,52 +76,53 @@ export class ChatRunner {
    * ```
    */
   stream(options: ChatRunOptions): AiStream {
-    const run = this.#prepareRun(options)
+    return this.#start(options, 'stream')
+  }
 
-    debug('streaming chat on "%s" with model "%s" (runId: %s)', run.provider, run.model, run.runId)
+  /**
+   * Starts a chat stream with unified tracing, error handling, and cancellation
+   * cleanup shared by both `run()` and `stream()`.
+   */
+  #start(options: ChatRunOptions, mode: 'run' | 'stream'): AiStream {
+    this.#validateOptions(options)
 
-    let chunks!: AsyncIterable<StreamChunk>
-    const done = new Promise<AgentResult>((resolve, reject) => {
-      chunks = chat({
-        ...run.chatOptions,
-        stream: true,
-        middleware: [
-          run.middleware,
-          {
-            name: 'adonisjs-ai-stream-settle',
-            onFinish: () => {
-              run.dispose()
-              resolve(run.toResult())
-            },
-            onAbort: () => {
-              run.dispose()
-              resolve(run.toResult())
-            },
-            onError: (_ctx, info) => {
-              run.dispose()
-              reject(this.#wrapError(info.error, run.provider, run.isAborted()))
-            },
-          },
-        ],
-      })
-    })
+    const isStreaming = mode === 'stream'
+    const runId = options.runId ?? randomUUID()
+    const threadId = options.threadId
+    const provider = options.provider ?? this.#adapter.name
+    const model = options.model ?? this.#adapter.model
+    const abortController = new AbortController()
+
+    debug(
+      '%s chat on "%s" with model "%s" (runId: %s)',
+      isStreaming ? 'streaming' : 'running',
+      provider,
+      model,
+      runId
+    )
+
+    const { chunks, done } = options.signal?.aborted
+      ? this.#createAbortedStream(options.signal.reason, abortController, runId)
+      : this.#createChatStream(options, { runId, threadId, provider, model, abortController })
 
     const tracedDone = aiModelCall.hasSubscribers
       ? aiModelCall.tracePromise(() => done, {
           operation: 'chat',
-          runId: run.runId,
-          threadId: run.threadId,
-          provider: run.provider,
-          model: run.model,
-          streaming: true,
+          runId,
+          threadId,
+          provider,
+          model,
+          streaming: isStreaming,
         })
       : done
 
-    return new AiStream(chunks, run.abortController, tracedDone)
+    return new AiStream(chunks, abortController, tracedDone)
   }
 
-  /** Validates options and prepares TanStack chat config, abort link, and collector middleware. */
-  #prepareRun(options: ChatRunOptions) {
+  /**
+   * Validates chat run options before starting a run.
+   */
+  #validateOptions(options: ChatRunOptions): void {
     const hasNoMessages = !Array.isArray(options?.messages) || options.messages.length === 0
     if (hasNoMessages) {
       throw new InvalidArgumentsException('Invalid chat run options. Missing "messages" array')
@@ -160,29 +134,80 @@ export class ChatRunner {
         'Invalid chat run options. "timeoutMs" must be greater than 0'
       )
     }
+  }
 
-    const runId = options.runId ?? randomUUID()
-    const threadId = options.threadId
-    const provider = options.provider ?? this.#adapter.name
-    const model = options.model ?? this.#adapter.model
-    const abortController = new AbortController()
-    const signals = [
-      options.signal,
-      options.timeoutMs !== undefined ? AbortSignal.timeout(options.timeoutMs) : undefined,
-    ].filter((signal): signal is AbortSignal => signal !== undefined)
+  /**
+   * Creates an already-rejected stream when the caller's signal is aborted before start.
+   */
+  #createAbortedStream(
+    reason: unknown,
+    abortController: AbortController,
+    runId: string
+  ): { chunks: AsyncIterable<StreamChunk>; done: Promise<AgentResult> } {
+    debug('chat run "%s" already aborted before start', runId)
+    abortController.abort(reason)
+
+    const chunks: AsyncIterable<StreamChunk> = {
+      async *[Symbol.asyncIterator]() {
+        throw reason
+      },
+    }
+
+    return { chunks, done: Promise.reject<AgentResult>(reason) }
+  }
+
+  /**
+   * Wires abort signals, creates the single collector middleware, and starts TanStack `chat()`.
+   */
+  #createChatStream(
+    options: ChatRunOptions,
+    context: {
+      runId: string
+      threadId: string | undefined
+      provider: string
+      model: string
+      abortController: AbortController
+    }
+  ): { chunks: AsyncIterable<StreamChunk>; done: Promise<AgentResult> } {
+    const { runId, threadId, provider, model, abortController } = context
+
+    const signals: AbortSignal[] = []
+    if (options.signal) {
+      signals.push(options.signal)
+    }
+    if (options.timeoutMs !== undefined) {
+      signals.push(AbortSignal.timeout(options.timeoutMs))
+    }
 
     const linked = signals.length > 0 ? AbortSignal.any(signals) : undefined
     const abortListener = linked
       ? addAbortListener(linked, () => abortController.abort(linked.reason))
       : undefined
+    const isRunAborted = () => abortController.signal.aborted || Boolean(linked?.aborted)
+    const dispose = () => abortListener?.[Symbol.dispose]()
 
     const state = {
       text: '',
       steps: 0,
       finishReason: null as string | null,
-      wasAborted: false,
+      isAborted: false,
       usage: undefined as TokenUsage | undefined,
     }
+
+    const toResult = (): AgentResult => ({
+      status: state.isAborted ? 'aborted' : 'completed',
+      runId,
+      threadId,
+      text: state.text,
+      output: undefined,
+      usage: state.usage ?? { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+      steps: state.steps,
+      finishReason: state.finishReason,
+      provider,
+      model,
+    })
+
+    const { promise: done, resolve, reject } = Promise.withResolvers<AgentResult>()
 
     const middleware: ChatMiddleware = {
       name: 'adonisjs-ai-collector',
@@ -201,58 +226,48 @@ export class ChatRunner {
       onFinish: (_ctx, info) => {
         state.finishReason = info.finishReason
         state.text = info.content
+        dispose()
+        resolve(toResult())
       },
-      onAbort: () => {
-        state.wasAborted = true
+      onAbort: (ctx) => {
+        state.isAborted = true
+        state.text = ctx.accumulatedContent
+        dispose()
+        resolve(toResult())
+      },
+      onError: (_ctx, info) => {
+        dispose()
+        reject(this.#wrapError(info.error, provider, isRunAborted()))
       },
     }
 
-    const modelOptions: Record<string, unknown> = {}
-    if (options.temperature !== undefined) modelOptions.temperature = options.temperature
-    if (options.maxTokens !== undefined) modelOptions.maxTokens = options.maxTokens
-
-    const chatOptions = {
-      adapter: this.#adapter,
-      messages: options.messages,
-      threadId: threadId ?? randomUUID(),
-      runId,
-      abortController,
-      debug: false as const,
-      ...(options.systemPrompts ? { systemPrompts: options.systemPrompts } : {}),
-      ...(Object.keys(modelOptions).length > 0 ? { modelOptions } : {}),
+    let chunks: AsyncIterable<StreamChunk>
+    try {
+      chunks = chat({
+        adapter: this.#adapter,
+        messages: options.messages,
+        threadId: threadId ?? randomUUID(),
+        runId,
+        abortController,
+        debug: false,
+        stream: true,
+        middleware: [middleware],
+        ...(options.systemPrompts ? { systemPrompts: options.systemPrompts } : {}),
+        ...(options.modelOptions !== undefined ? { modelOptions: options.modelOptions } : {}),
+      })
+    } catch (error) {
+      dispose()
+      throw error
     }
 
-    const toResult = (): AgentResult => ({
-      status: state.wasAborted ? 'aborted' : 'completed',
-      runId,
-      threadId,
-      text: state.text,
-      output: undefined,
-      usage: state.usage ?? { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
-      steps: state.steps,
-      finishReason: state.finishReason,
-      provider,
-      model,
-    })
-
-    return {
-      runId,
-      threadId,
-      provider,
-      model,
-      abortController,
-      isAborted: () => abortController.signal.aborted || Boolean(linked?.aborted),
-      dispose: () => abortListener?.[Symbol.dispose](),
-      state,
-      middleware,
-      chatOptions,
-      toResult,
-    }
+    return { chunks, done }
   }
 
-  /** Wraps provider errors in E_AI_PROVIDER_ERROR while preserving AbortError unchanged. */
-  #wrapError(error: unknown, provider: string, aborted: boolean): unknown {
-    if (aborted) {
+  /**
+   * Wraps provider errors in E_AI_PROVIDER_ERROR while preserving AbortError unchanged.
+   */
+  #wrapError(error: unknown, provider: string, isAborted: boolean): unknown {
+    if (isAborted) {
       return error
     }
 

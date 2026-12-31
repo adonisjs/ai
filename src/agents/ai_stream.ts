@@ -62,7 +62,9 @@ export class AiStream<Output = unknown> implements AsyncIterable<StreamChunk> {
       try {
         await streamToText(this)
       } catch {
-        // Terminal errors are surfaced through #done
+        /**
+         * Terminal errors are surfaced through #done
+         */
       }
     }
 

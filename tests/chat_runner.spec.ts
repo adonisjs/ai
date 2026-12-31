@@ -64,6 +64,27 @@ test.group('ChatRunner | run', () => {
     assert.isNumber(second.usage.promptTokensDetails?.cachedTokens)
   })
 
+  test('forward modelOptions unchanged to the adapter', async ({ assert }) => {
+    let receivedModelOptions: Record<string, unknown> | undefined
+    const adapter = fakeText({ model: 'options-model' })
+    adapter.setResponses([
+      ({ request }) => {
+        receivedModelOptions = request.modelOptions
+        return { text: 'Configured reply' }
+      },
+    ])
+    const runner = new ChatRunner(adapter)
+    const modelOptions = { temperature: 0.2, max_tokens: 128, top_p: 0.9 }
+
+    const result = await runner.run({
+      messages: [{ role: 'user', content: 'Use custom options' }],
+      modelOptions,
+    })
+
+    assert.equal(result.text, 'Configured reply')
+    assert.strictEqual(receivedModelOptions, modelOptions)
+  })
+
   test('wrap provider errors in E_AI_PROVIDER_ERROR with original cause', async ({ assert }) => {
     assert.plan(3)
 
@@ -87,7 +108,7 @@ test.group('ChatRunner | run', () => {
   })
 
   test('reject without wrapping when signal is already aborted', async ({ assert }) => {
-    assert.plan(2)
+    assert.plan(3)
 
     const adapter = fakeText({ model: 'test-model' })
     adapter.setResponses([{ text: 'Should not run' }])
@@ -101,6 +122,7 @@ test.group('ChatRunner | run', () => {
     } catch (error) {
       assert.notInstanceOf(error, errors.E_AI_PROVIDER_ERROR)
       assert.equal((error as Error).message, 'This operation was aborted')
+      assert.equal(adapter.state.callCount, 0)
     }
   })
 
@@ -273,6 +295,36 @@ test.group('ChatRunner | stream', () => {
 
     assert.isAtLeast(received.length, 1)
     assert.equal(result.status, 'aborted')
+  })
+
+  test('keep text received before abort when aborting mid-stream', async ({ assert }) => {
+    const fullText = 'Hello world from AdonisJS AI streaming runner'
+    const adapter = fakeText({ model: 'abort-model' })
+    adapter.setResponses([{ text: fullText }])
+    const runner = new ChatRunner(adapter)
+
+    const stream = runner.stream({
+      messages: [{ role: 'user', content: 'Stream and abort mid-way' }],
+    })
+
+    let streamedText = ''
+    let textChunkCount = 0
+    for await (const chunk of stream) {
+      if (chunk.type === 'TEXT_MESSAGE_CONTENT') {
+        streamedText += chunk.delta
+        textChunkCount += 1
+        if (textChunkCount === 3) {
+          stream.abort()
+        }
+      }
+    }
+
+    const result = await stream.result()
+
+    assert.equal(result.status, 'aborted')
+    assert.equal(result.text, streamedText)
+    assert.equal(result.text, 'Hello world ')
+    assert.isBelow(result.text.length, fullText.length)
   })
 
   test('yield RUN_ERROR chunk and reject .result() with E_AI_PROVIDER_ERROR on stream failure', async ({

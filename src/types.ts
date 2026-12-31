@@ -37,8 +37,7 @@ export interface ChatRunOptions {
   model?: string
   runId?: string
   threadId?: string
-  temperature?: number
-  maxTokens?: number
+  modelOptions?: Record<string, unknown>
   signal?: AbortSignal
   timeoutMs?: number
 }

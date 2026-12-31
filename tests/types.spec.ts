@@ -68,6 +68,16 @@ test.group('Public types', () => {
     expectTypeOf<SummaryStream['abort']>().returns.toEqualTypeOf<void>()
   })
 
+  test('expose ChatRunOptions with modelOptions instead of temperature and maxTokens', ({
+    expectTypeOf,
+  }) => {
+    expectTypeOf<ChatRunOptions['modelOptions']>().toEqualTypeOf<
+      Record<string, unknown> | undefined
+    >()
+    expectTypeOf<ChatRunOptions>().not.toHaveProperty('temperature')
+    expectTypeOf<ChatRunOptions>().not.toHaveProperty('maxTokens')
+  })
+
   test('expose ChatRunner run and stream methods with ChatRunOptions and AgentResult', ({
     expectTypeOf,
   }) => {
