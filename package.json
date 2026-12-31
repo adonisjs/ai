@@ -1,0 +1,164 @@
+{
+  "name": "@adonisjs/ai",
+  "description": "AI SDK for AdonisJS built on TanStack AI",
+  "version": "0.0.0",
+  "main": "build/index.js",
+  "type": "module",
+  "files": [
+    "build",
+    "!build/bin",
+    "!build/tests"
+  ],
+  "exports": {
+    ".": "./build/index.js",
+    "./types": "./build/src/types.js",
+    "./tracing_channels": "./build/src/tracing_channels.js"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "pretest": "npm run lint",
+    "test": "npm run quick:test",
+    "lint": "eslint",
+    "format": "prettier --write .",
+    "typecheck": "tsc --noEmit",
+    "clean": "del-cli build",
+    "precompile": "npm run lint && npm run clean",
+    "compile": "tsdown && tsc --emitDeclarationOnly --declaration",
+    "build": "npm run compile",
+    "release": "npx release-it",
+    "version": "npm run build",
+    "quick:test": "node --enable-source-maps --import=@poppinss/ts-exec bin/test.ts"
+  },
+  "dependencies": {
+    "@poppinss/exception": "^1.2.3",
+    "@tanstack/ai": "^1.16.0",
+    "@tanstack/ai-compaction": "^1.1.2",
+    "@tanstack/ai-persistence": "^1.2.0",
+    "obug": "^3.0.0"
+  },
+  "devDependencies": {
+    "@adonisjs/eslint-config": "^3.1.0",
+    "@adonisjs/prettier-config": "^1.5.0",
+    "@adonisjs/tsconfig": "^2.0.0",
+    "@japa/assert": "^4.2.0",
+    "@japa/expect-type": "^2.0.4",
+    "@japa/file-system": "^3.0.0",
+    "@japa/runner": "^5.3.0",
+    "@poppinss/ts-exec": "^1.4.4",
+    "@release-it/conventional-changelog": "^12.0.0",
+    "@types/node": "^26.2.0",
+    "del-cli": "^7.0.0",
+    "eslint": "^10.8.1",
+    "prettier": "^3.9.6",
+    "release-it": "^21.0.2",
+    "tsdown": "^0.22.14",
+    "typescript": "^6.0.3"
+  },
+  "peerDependencies": {
+    "@adonisjs/drive": "^4.0.0",
+    "@adonisjs/lock": "^2.0.0",
+    "@adonisjs/lucid": "^22.0.0",
+    "@opentelemetry/api": "^1.9.0",
+    "@tanstack/ai-anthropic": "^1.4.2",
+    "@tanstack/ai-cohere": "^1.2.0",
+    "@tanstack/ai-gemini": "^1.8.0",
+    "@tanstack/ai-ollama": "^1.2.1",
+    "@tanstack/ai-openai": "^1.5.0",
+    "@tanstack/ai-openrouter": "^1.4.1"
+  },
+  "peerDependenciesMeta": {
+    "@adonisjs/drive": {
+      "optional": true
+    },
+    "@adonisjs/lock": {
+      "optional": true
+    },
+    "@adonisjs/lucid": {
+      "optional": true
+    },
+    "@opentelemetry/api": {
+      "optional": true
+    },
+    "@tanstack/ai-anthropic": {
+      "optional": true
+    },
+    "@tanstack/ai-cohere": {
+      "optional": true
+    },
+    "@tanstack/ai-gemini": {
+      "optional": true
+    },
+    "@tanstack/ai-ollama": {
+      "optional": true
+    },
+    "@tanstack/ai-openai": {
+      "optional": true
+    },
+    "@tanstack/ai-openrouter": {
+      "optional": true
+    }
+  },
+  "homepage": "https://github.com/adonisjs/ai#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/adonisjs/ai.git"
+  },
+  "bugs": {
+    "url": "https://github.com/adonisjs/ai/issues"
+  },
+  "keywords": [
+    "adonisjs",
+    "ai",
+    "agents",
+    "llm"
+  ],
+  "author": "Harminder Virk <virk@adonisjs.com>",
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "tsdown": {
+    "entry": [
+      "index.ts",
+      "src/types.ts",
+      "src/tracing_channels.ts"
+    ],
+    "outDir": "./build",
+    "clean": true,
+    "format": "esm",
+    "minify": "dce-only",
+    "fixedExtension": false,
+    "dts": false,
+    "treeshake": false,
+    "sourcemaps": false,
+    "target": "esnext"
+  },
+  "release-it": {
+    "git": {
+      "requireCleanWorkingDir": true,
+      "requireUpstream": true,
+      "commitMessage": "chore(release): ${version}",
+      "tagAnnotation": "v${version}",
+      "push": true,
+      "tagName": "v${version}"
+    },
+    "github": {
+      "release": true
+    },
+    "npm": {
+      "publish": true,
+      "skipChecks": true
+    },
+    "plugins": {
+      "@release-it/conventional-changelog": {
+        "preset": {
+          "name": "angular"
+        }
+      }
+    }
+  },
+  "prettier": "@adonisjs/prettier-config"
+}
