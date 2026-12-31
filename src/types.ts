@@ -7,38 +7,12 @@
  * file that was distributed with this source code.
  */
 
-/**
- * Terminal or paused status of a chat or agent run
- */
-export type RunStatus = 'completed' | 'interrupted' | 'aborted'
+import type { ModelMessage, RunStatus, StreamChunk, TokenUsage } from '@tanstack/ai'
+
+export type { ModelMessage, RunStatus, StreamChunk, TokenUsage }
 
 /**
- * Aggregated token usage across all model calls in a run
- */
-export interface TokenUsage {
-  inputTokens: number
-  outputTokens: number
-  totalTokens: number
-  cachedInputTokens?: number
-}
-
-/**
- * Read-only record of a pending or resolved human-in-the-loop interrupt
- */
-export interface InterruptRecord {
-  interruptId: string
-  runId: string
-  threadId?: string
-  type: string
-  payload: Record<string, unknown>
-  status: 'pending' | 'resolved' | 'cancelled'
-  requestedAt: number
-  resolvedAt?: number
-  response?: unknown
-}
-
-/**
- * Normalized result returned by a chat or agent run
+ * Result returned by a chat or agent run
  */
 export interface AgentResult<Output = unknown> {
   status: RunStatus
@@ -46,7 +20,6 @@ export interface AgentResult<Output = unknown> {
   threadId: string | undefined
   text: string
   output: Output
-  interrupts: InterruptRecord[]
   usage: TokenUsage
   steps: number
   finishReason: string | null
@@ -56,80 +29,15 @@ export interface AgentResult<Output = unknown> {
 }
 
 /**
- * Normalized event yielded by an AiStream
- */
-export type AiStreamEvent<Output = unknown> =
-  | { type: 'text'; delta: string; subagentRunId?: string }
-  | { type: 'thinking'; delta: string; subagentRunId?: string }
-  | {
-      type: 'tool_call'
-      toolCallId: string
-      toolName: string
-      input: unknown
-      subagentRunId?: string
-    }
-  | {
-      type: 'tool_result'
-      toolCallId: string
-      toolName: string
-      result: unknown
-      subagentRunId?: string
-    }
-  | { type: 'interrupt'; interrupt: InterruptRecord }
-  | {
-      type: 'custom'
-      name: string
-      payload: Record<string, unknown>
-      subagentRunId?: string
-    }
-  | { type: 'finished'; result: AgentResult<Output> }
-
-/**
- * Options used to construct an AiStream
- */
-export interface AiStreamOptions<Output = unknown> {
-  /**
-   * Produces the normalized stream of AdonisJS AI events
-   */
-  createEventStream: () => AsyncIterable<AiStreamEvent<Output>>
-
-  /**
-   * Returns a standard Web Response streaming Server-Sent Events
-   */
-  createSseResponse: (init?: ResponseInit) => Response
-
-  /**
-   * Returns the promise that settles with the final AgentResult
-   */
-  getResult: () => Promise<AgentResult<Output>>
-
-  /**
-   * Aborts the underlying run
-   */
-  abort: (reason?: unknown) => void
-}
-
-/**
- * Message passed into a chat run
- */
-export interface ChatMessage {
-  role: 'user' | 'assistant' | 'tool'
-  content: string | null
-  name?: string
-  toolCallId?: string
-}
-
-/**
  * Options accepted by a low-level chat run
  */
 export interface ChatRunOptions {
-  messages: ChatMessage[]
+  messages: ModelMessage[]
   systemPrompts?: string[]
   provider?: string
   model?: string
   runId?: string
   threadId?: string
-  maxSteps?: number
   temperature?: number
   maxTokens?: number
   signal?: AbortSignal

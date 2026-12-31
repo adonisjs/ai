@@ -8,49 +8,48 @@
  */
 
 import { RuntimeException } from '@poppinss/exception'
-import type { AgentResult, AiStreamEvent, AiStreamOptions } from '../types.ts'
+import { toServerSentEventsResponse } from '@tanstack/ai'
+import type { AgentResult, StreamChunk } from '../types.ts'
 
 /**
  * Stream handle returned by streaming chat and agent runs.
- * Implements AsyncIterable for normalized events, resolves `.result` to the
- * final AgentResult, converts to a Web SSE Response, and supports cancellation.
  */
-export class AiStream<Output = unknown> implements AsyncIterable<AiStreamEvent<Output>> {
-  /**
-   * Internal runtime callbacks backing this stream
-   */
-  #options: AiStreamOptions<Output>
+export class AiStream<Output = unknown> implements AsyncIterable<StreamChunk> {
+  /** Underlying stream of TanStack AI chunks */
+  #chunks: AsyncIterable<StreamChunk>
 
-  /**
-   * Whether a consumer has already attached to this stream
-   */
+  /** Controller used to abort the underlying streaming run */
+  #abortController: AbortController
+
+  /** Promise that settles with the final AgentResult */
+  #result: Promise<AgentResult<Output>>
+
+  /** Whether a consumer has already attached to this stream */
   #hasConsumer = false
 
   /**
-   * Whether a background drain microtask has been scheduled for `.result`
-   */
-  #isDrainScheduled = false
-
-  /**
-   * @param options - Runtime callbacks that drive the stream
+   * @param chunks - Async iterable of TanStack StreamChunks
+   * @param abortController - Controller that cancels the underlying run
+   * @param result - Promise that settles with the final AgentResult
    *
    * @example
    * ```ts
-   * const stream = new AiStream({
-   *   createEventStream,
-   *   createSseResponse,
-   *   getResult,
-   *   abort,
-   * })
+   * const stream = new AiStream(chunks, abortController, resultPromise)
    * ```
    */
-  constructor(options: AiStreamOptions<Output>) {
-    this.#options = options
+  constructor(
+    chunks: AsyncIterable<StreamChunk>,
+    abortController: AbortController,
+    result: Promise<AgentResult<Output>>
+  ) {
+    this.#chunks = chunks
+    this.#abortController = abortController
+    this.#result = result
+    this.#result.catch(() => {})
   }
 
   /**
-   * Resolves to the final AgentResult once the stream completes.
-   * Awaiting `.result` without iterating drains the stream automatically.
+   * Resolves to the final AgentResult once the stream completes, auto-draining if unread.
    *
    * @example
    * ```ts
@@ -58,42 +57,34 @@ export class AiStream<Output = unknown> implements AsyncIterable<AiStreamEvent<O
    * ```
    */
   get result(): Promise<AgentResult<Output>> {
-    const shouldScheduleDrain = !this.#hasConsumer && !this.#isDrainScheduled
-
-    /**
-     * Defer background draining to a microtask so callers who read `.result`
-     * right before starting `for await` or `.toSseResponse()` can still attach
-     */
-    if (shouldScheduleDrain) {
-      this.#isDrainScheduled = true
+    if (!this.#hasConsumer) {
       queueMicrotask(() => {
-        void this.#drainInBackground()
+        if (!this.#hasConsumer) {
+          void this.#drain()
+        }
       })
     }
 
-    return this.#options.getResult()
+    return this.#result
   }
 
   /**
-   * Iterates normalized AdonisJS AI stream events.
+   * Iterates raw TanStack StreamChunks directly.
    *
    * @example
    * ```ts
-   * for await (const event of stream) {
-   *   if (event.type === 'text') {
-   *     process.stdout.write(event.delta)
-   *   }
+   * for await (const chunk of stream) {
+   *   if (chunk.type === 'TEXT_MESSAGE_CONTENT') process.stdout.write(chunk.delta)
    * }
    * ```
    */
-  [Symbol.asyncIterator](): AsyncIterator<AiStreamEvent<Output>> {
+  [Symbol.asyncIterator](): AsyncIterator<StreamChunk> {
     this.#claimConsumer()
-    return this.#options.createEventStream()[Symbol.asyncIterator]()
+    return this.#chunks[Symbol.asyncIterator]()
   }
 
   /**
-   * Returns a standard Web Response formatted as Server-Sent Events
-   * (`Content-Type: text/event-stream`).
+   * Returns a standard Web Response formatted as Server-Sent Events (`text/event-stream`).
    *
    * @param init - Optional Web Response initialization options
    *
@@ -104,7 +95,10 @@ export class AiStream<Output = unknown> implements AsyncIterable<AiStreamEvent<O
    */
   toSseResponse(init?: ResponseInit): Response {
     this.#claimConsumer()
-    return this.#options.createSseResponse(init)
+    return toServerSentEventsResponse(this.#chunks, {
+      ...init,
+      abortController: this.#abortController,
+    })
   }
 
   /**
@@ -118,16 +112,11 @@ export class AiStream<Output = unknown> implements AsyncIterable<AiStreamEvent<O
    * ```
    */
   abort(reason?: unknown): void {
-    this.#options.abort(reason)
+    this.#abortController.abort(reason)
   }
 
-  /**
-   * Marks the stream as consumed and rejects a second consumer.
-   */
+  /** Marks the stream as consumed and rejects a second consumer. */
   #claimConsumer(): void {
-    /**
-     * A stream can only be consumed once by iteration or SSE encoding
-     */
     if (this.#hasConsumer) {
       throw new RuntimeException('Cannot consume AiStream more than once')
     }
@@ -135,21 +124,12 @@ export class AiStream<Output = unknown> implements AsyncIterable<AiStreamEvent<O
     this.#hasConsumer = true
   }
 
-  /**
-   * Drains the event stream when a caller awaits `.result` without iterating.
-   */
-  async #drainInBackground(): Promise<void> {
-    /**
-     * Another consumer attached before the microtask fired
-     */
-    if (this.#hasConsumer) {
-      return
-    }
-
+  /** Drains chunks when a caller awaits `.result` without iterating. */
+  async #drain(): Promise<void> {
     this.#hasConsumer = true
 
     try {
-      const iterator = this.#options.createEventStream()[Symbol.asyncIterator]()
+      const iterator = this.#chunks[Symbol.asyncIterator]()
       while (true) {
         const next = await iterator.next()
         if (next.done) {
@@ -157,9 +137,7 @@ export class AiStream<Output = unknown> implements AsyncIterable<AiStreamEvent<O
         }
       }
     } catch {
-      /**
-       * Terminal errors are surfaced through `.result`
-       */
+      /** Terminal errors are surfaced through `.result` */
     }
   }
 }

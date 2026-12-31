@@ -9,29 +9,41 @@
 
 import { test } from '@japa/runner'
 import type { TracingChannel } from 'node:diagnostics_channel'
+import type {
+  ModelMessage as TanStackModelMessage,
+  RunStatus as TanStackRunStatus,
+  StreamChunk as TanStackStreamChunk,
+  TokenUsage as TanStackTokenUsage,
+} from '@tanstack/ai'
 import { errors, tracingChannels, type AiStream } from '../index.ts'
 import type {
   AgentResult,
   AiAgentRunTracingData,
   AiModelCallTracingData,
-  AiStreamEvent,
   AiToolExecuteTracingData,
   ChatRunOptions,
-  InterruptRecord,
+  ModelMessage,
   RunStatus,
+  StreamChunk,
   TokenUsage,
 } from '../src/types.ts'
 import type { ChatRunner } from '../src/runtime/chat_runner.ts'
 
 test.group('Public types', () => {
-  test('expose normalized AgentResult without TanStack types', ({ expectTypeOf }) => {
+  test('re-export TanStack plain data types from src/types.ts', ({ expectTypeOf }) => {
+    expectTypeOf<StreamChunk>().toEqualTypeOf<TanStackStreamChunk>()
+    expectTypeOf<ModelMessage>().toEqualTypeOf<TanStackModelMessage>()
+    expectTypeOf<TokenUsage>().toEqualTypeOf<TanStackTokenUsage>()
+    expectTypeOf<RunStatus>().toEqualTypeOf<TanStackRunStatus>()
+  })
+
+  test('expose AgentResult with re-exported RunStatus and TokenUsage', ({ expectTypeOf }) => {
     expectTypeOf<AgentResult<{ summary: string }>>().toEqualTypeOf<{
       status: RunStatus
       runId: string
       threadId: string | undefined
       text: string
       output: { summary: string }
-      interrupts: InterruptRecord[]
       usage: TokenUsage
       steps: number
       finishReason: string | null
@@ -41,12 +53,12 @@ test.group('Public types', () => {
     }>()
   })
 
-  test('expose AiStream as AsyncIterable with typed result, SSE response, and abort', ({
+  test('expose AiStream as AsyncIterable<StreamChunk> with typed result, SSE response, and abort', ({
     expectTypeOf,
   }) => {
     type SummaryStream = AiStream<{ summary: string }>
 
-    expectTypeOf<SummaryStream>().toExtend<AsyncIterable<AiStreamEvent<{ summary: string }>>>()
+    expectTypeOf<SummaryStream>().toExtend<AsyncIterable<StreamChunk>>()
     expectTypeOf<SummaryStream['result']>().toEqualTypeOf<
       Promise<AgentResult<{ summary: string }>>
     >()
@@ -56,7 +68,9 @@ test.group('Public types', () => {
     expectTypeOf<SummaryStream['abort']>().returns.toEqualTypeOf<void>()
   })
 
-  test('expose ChatRunner run and stream methods with AdonisJS-owned types', ({ expectTypeOf }) => {
+  test('expose ChatRunner run and stream methods with ChatRunOptions and AgentResult', ({
+    expectTypeOf,
+  }) => {
     expectTypeOf<ChatRunner['run']>().parameters.toEqualTypeOf<[options: ChatRunOptions]>()
     expectTypeOf<ChatRunner['run']>().returns.toEqualTypeOf<Promise<AgentResult>>()
     expectTypeOf<ChatRunner['stream']>().parameters.toEqualTypeOf<[options: ChatRunOptions]>()

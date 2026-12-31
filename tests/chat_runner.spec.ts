@@ -12,12 +12,10 @@ import { fakeText } from '@tanstack/ai/testing'
 import { AiStream, errors, tracingChannels } from '../index.ts'
 import * as subpathTracingChannels from '../src/tracing_channels.ts'
 import { ChatRunner } from '../src/runtime/chat_runner.ts'
-import type { AiModelCallTracingData, AiStreamEvent } from '../src/types.ts'
+import type { AiModelCallTracingData, StreamChunk } from '../src/types.ts'
 
 test.group('ChatRunner | run', () => {
-  test('execute a non-streaming chat call and return a normalized AgentResult', async ({
-    assert,
-  }) => {
+  test('execute a non-streaming chat call and return AgentResult', async ({ assert }) => {
     const adapter = fakeText({ model: 'test-model' })
     adapter.setResponses([{ text: 'Hello from AdonisJS AI' }])
     const runner = new ChatRunner(adapter)
@@ -32,10 +30,12 @@ test.group('ChatRunner | run', () => {
     assert.isUndefined(result.threadId)
     assert.equal(result.text, 'Hello from AdonisJS AI')
     assert.isUndefined(result.output)
-    assert.deepEqual(result.interrupts, [])
-    assert.isAbove(result.usage.inputTokens, 0)
-    assert.isAbove(result.usage.outputTokens, 0)
-    assert.equal(result.usage.totalTokens, result.usage.inputTokens + result.usage.outputTokens)
+    assert.isAbove(result.usage.promptTokens, 0)
+    assert.isAbove(result.usage.completionTokens, 0)
+    assert.equal(
+      result.usage.totalTokens,
+      result.usage.promptTokens + result.usage.completionTokens
+    )
     assert.equal(result.steps, 1)
     assert.equal(result.finishReason, 'stop')
     assert.isFalse(result.loopStopped)
@@ -43,7 +43,7 @@ test.group('ChatRunner | run', () => {
     assert.equal(result.model, 'test-model')
   })
 
-  test('preserve threadId and cached token counts when provided', async ({ assert }) => {
+  test('preserve threadId and cached token details when provided', async ({ assert }) => {
     const adapter = fakeText({ model: 'cached-model', cache: true })
     adapter.setResponses([{ text: 'First reply' }, { text: 'Second reply' }])
     const runner = new ChatRunner(adapter)
@@ -62,7 +62,7 @@ test.group('ChatRunner | run', () => {
     assert.equal(second.threadId, 'thread-42')
     assert.equal(second.provider, 'anthropic')
     assert.equal(second.model, 'cached-model')
-    assert.isNumber(second.usage.cachedInputTokens)
+    assert.isNumber(second.usage.promptTokensDetails?.cachedTokens)
   })
 
   test('wrap provider errors in E_AI_PROVIDER_ERROR with original cause', async ({ assert }) => {
@@ -138,10 +138,6 @@ test.group('ChatRunner | run', () => {
       'Invalid chat run options. Missing "messages" array'
     )
     assert.throws(
-      () => runner.run({ messages: [{ role: 'user', content: 'Hi' }], maxSteps: 0 }),
-      'Invalid chat run options. "maxSteps" must be greater than or equal to 1'
-    )
-    assert.throws(
       () => runner.run({ messages: [{ role: 'user', content: 'Hi' }], timeoutMs: 0 }),
       'Invalid chat run options. "timeoutMs" must be greater than 0'
     )
@@ -149,7 +145,7 @@ test.group('ChatRunner | run', () => {
 })
 
 test.group('ChatRunner | stream', () => {
-  test('stream normalized AiStreamEvents and resolve .result to AgentResult', async ({
+  test('stream raw TanStack StreamChunks and resolve .result to AgentResult', async ({
     assert,
   }) => {
     const adapter = fakeText({ model: 'stream-model' })
@@ -164,26 +160,24 @@ test.group('ChatRunner | stream', () => {
 
     assert.instanceOf(stream, AiStream)
 
-    const events: AiStreamEvent[] = []
-    for await (const event of stream) {
-      events.push(event)
+    const chunks: StreamChunk[] = []
+    for await (const chunk of stream) {
+      chunks.push(chunk)
     }
 
-    const thinkingText = events
-      .filter((event) => event.type === 'thinking')
-      .map((event) => event.delta)
+    const thinkingText = chunks
+      .filter((chunk) => chunk.type === 'REASONING_MESSAGE_CONTENT')
+      .map((chunk) => chunk.delta)
       .join('')
-    const visibleText = events
-      .filter((event) => event.type === 'text')
-      .map((event) => event.delta)
+    const visibleText = chunks
+      .filter((chunk) => chunk.type === 'TEXT_MESSAGE_CONTENT')
+      .map((chunk) => chunk.delta)
       .join('')
-    const finishedEvent = events.find((event) => event.type === 'finished')
     const result = await stream.result
 
     assert.equal(thinkingText, 'Let me think')
     assert.equal(visibleText, 'Streaming hello world')
-    assert.isDefined(finishedEvent)
-    assert.deepEqual(finishedEvent?.result, result)
+    assert.isTrue(chunks.some((chunk) => chunk.type === 'RUN_FINISHED'))
     assert.equal(result.status, 'completed')
     assert.equal(result.runId, 'run-stream-1')
     assert.equal(result.threadId, 'thread-stream-1')
@@ -222,9 +216,9 @@ test.group('ChatRunner | stream', () => {
 
     const resultPromise = stream.result
     let collected = ''
-    for await (const event of stream) {
-      if (event.type === 'text') {
-        collected += event.delta
+    for await (const chunk of stream) {
+      if (chunk.type === 'TEXT_MESSAGE_CONTENT') {
+        collected += chunk.delta
       }
     }
 
@@ -271,10 +265,10 @@ test.group('ChatRunner | stream', () => {
       messages: [{ role: 'user', content: 'Stream and abort' }],
     })
 
-    const received: AiStreamEvent[] = []
-    for await (const event of stream) {
-      received.push(event)
-      if (event.type === 'text') {
+    const received: StreamChunk[] = []
+    for await (const chunk of stream) {
+      received.push(chunk)
+      if (chunk.type === 'TEXT_MESSAGE_CONTENT') {
         stream.abort()
       }
     }
@@ -302,9 +296,9 @@ test.group('ChatRunner | stream', () => {
     const resultPromise = stream.result
 
     try {
-      const collected: AiStreamEvent[] = []
-      for await (const event of stream) {
-        collected.push(event)
+      const collected: StreamChunk[] = []
+      for await (const chunk of stream) {
+        collected.push(chunk)
       }
     } catch (error) {
       assert.instanceOf(error, errors.E_AI_PROVIDER_ERROR)
