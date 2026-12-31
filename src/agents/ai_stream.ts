@@ -8,7 +8,7 @@
  */
 
 import { RuntimeException } from '@poppinss/exception'
-import { toServerSentEventsResponse } from '@tanstack/ai'
+import { streamToText, toServerSentEventsResponse } from '@tanstack/ai'
 import type { AgentResult, StreamChunk } from '../types.ts'
 
 /**
@@ -21,51 +21,52 @@ export class AiStream<Output = unknown> implements AsyncIterable<StreamChunk> {
   /** Controller used to abort the underlying streaming run */
   #abortController: AbortController
 
-  /** Promise that settles with the final AgentResult */
-  #result: Promise<AgentResult<Output>>
+  /** Promise that settles with the final AgentResult once the run finishes */
+  #done: Promise<AgentResult<Output>>
 
   /** Whether a consumer has already attached to this stream */
-  #hasConsumer = false
+  #consumed = false
 
   /**
    * @param chunks - Async iterable of TanStack StreamChunks
    * @param abortController - Controller that cancels the underlying run
-   * @param result - Promise that settles with the final AgentResult
+   * @param done - Promise that settles with the final AgentResult
    *
    * @example
    * ```ts
-   * const stream = new AiStream(chunks, abortController, resultPromise)
+   * const stream = new AiStream(chunks, abortController, done)
    * ```
    */
   constructor(
     chunks: AsyncIterable<StreamChunk>,
     abortController: AbortController,
-    result: Promise<AgentResult<Output>>
+    done: Promise<AgentResult<Output>>
   ) {
     this.#chunks = chunks
     this.#abortController = abortController
-    this.#result = result
-    this.#result.catch(() => {})
+    this.#done = done
+    this.#done.catch(() => {})
   }
 
   /**
-   * Resolves to the final AgentResult once the stream completes, auto-draining if unread.
+   * Resolves to the final AgentResult once the stream completes.
+   * Drains the stream automatically if it has not been consumed yet.
    *
    * @example
    * ```ts
-   * const result = await stream.result
+   * const result = await stream.result()
    * ```
    */
-  get result(): Promise<AgentResult<Output>> {
-    if (!this.#hasConsumer) {
-      queueMicrotask(() => {
-        if (!this.#hasConsumer) {
-          void this.#drain()
-        }
-      })
+  async result(): Promise<AgentResult<Output>> {
+    if (!this.#consumed) {
+      try {
+        await streamToText(this)
+      } catch {
+        // Terminal errors are surfaced through #done
+      }
     }
 
-    return this.#result
+    return this.#done
   }
 
   /**
@@ -79,7 +80,7 @@ export class AiStream<Output = unknown> implements AsyncIterable<StreamChunk> {
    * ```
    */
   [Symbol.asyncIterator](): AsyncIterator<StreamChunk> {
-    this.#claimConsumer()
+    this.#claim()
     return this.#chunks[Symbol.asyncIterator]()
   }
 
@@ -94,7 +95,7 @@ export class AiStream<Output = unknown> implements AsyncIterable<StreamChunk> {
    * ```
    */
   toSseResponse(init?: ResponseInit): Response {
-    this.#claimConsumer()
+    this.#claim()
     return toServerSentEventsResponse(this.#chunks, {
       ...init,
       abortController: this.#abortController,
@@ -116,28 +117,11 @@ export class AiStream<Output = unknown> implements AsyncIterable<StreamChunk> {
   }
 
   /** Marks the stream as consumed and rejects a second consumer. */
-  #claimConsumer(): void {
-    if (this.#hasConsumer) {
+  #claim(): void {
+    if (this.#consumed) {
       throw new RuntimeException('Cannot consume AiStream more than once')
     }
 
-    this.#hasConsumer = true
-  }
-
-  /** Drains chunks when a caller awaits `.result` without iterating. */
-  async #drain(): Promise<void> {
-    this.#hasConsumer = true
-
-    try {
-      const iterator = this.#chunks[Symbol.asyncIterator]()
-      while (true) {
-        const next = await iterator.next()
-        if (next.done) {
-          break
-        }
-      }
-    } catch {
-      /** Terminal errors are surfaced through `.result` */
-    }
+    this.#consumed = true
   }
 }

@@ -8,6 +8,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { addAbortListener } from 'node:events'
 import { InvalidArgumentsException } from '@poppinss/exception'
 import {
   chat,
@@ -57,26 +58,23 @@ export class ChatRunner {
    */
   run(options: ChatRunOptions): Promise<AgentResult> {
     const run = this.#prepareRun(options)
-    options.signal?.throwIfAborted()
 
     debug('running chat on "%s" with model "%s" (runId: %s)', run.provider, run.model, run.runId)
 
     const execute = async (): Promise<AgentResult> => {
       try {
-        const res = await chat({ ...run.chatOptions, middleware: [run.middleware], stream: false })
+        options.signal?.throwIfAborted()
 
-        run.state.loopStopped = res.chunks.some(
-          (chunk) => chunk.type === 'RUN_FINISHED' && chunk.metadata?.tanstack?.loopStopped === true
-        )
+        const res = await chat({ ...run.chatOptions, middleware: [run.middleware], stream: false })
         if (!run.state.text && res.text) {
           run.state.text = res.text
         }
 
         return run.toResult()
       } catch (error) {
-        throw this.#wrapError(error, run.provider, run.abortController.signal)
+        throw this.#wrapError(error, run.provider, run.isAborted())
       } finally {
-        run.cleanupAbort()
+        run.dispose()
       }
     }
 
@@ -109,9 +107,34 @@ export class ChatRunner {
 
     debug('streaming chat on "%s" with model "%s" (runId: %s)', run.provider, run.model, run.runId)
 
-    const { promise: rawResult, resolve, reject } = Promise.withResolvers<AgentResult>()
-    const result = aiModelCall.hasSubscribers
-      ? aiModelCall.tracePromise(() => rawResult, {
+    let chunks!: AsyncIterable<StreamChunk>
+    const done = new Promise<AgentResult>((resolve, reject) => {
+      chunks = chat({
+        ...run.chatOptions,
+        stream: true,
+        middleware: [
+          run.middleware,
+          {
+            name: 'adonisjs-ai-stream-settle',
+            onFinish: () => {
+              run.dispose()
+              resolve(run.toResult())
+            },
+            onAbort: () => {
+              run.dispose()
+              resolve(run.toResult())
+            },
+            onError: (_ctx, info) => {
+              run.dispose()
+              reject(this.#wrapError(info.error, run.provider, run.isAborted()))
+            },
+          },
+        ],
+      })
+    })
+
+    const tracedDone = aiModelCall.hasSubscribers
+      ? aiModelCall.tracePromise(() => done, {
           operation: 'chat',
           runId: run.runId,
           threadId: run.threadId,
@@ -119,63 +142,9 @@ export class ChatRunner {
           model: run.model,
           streaming: true,
         })
-      : rawResult
+      : done
 
-    const wrapError = this.#wrapError.bind(this)
-
-    const iterate = async function* (): AsyncGenerator<StreamChunk> {
-      let hasSettled = false
-      let runError: unknown
-
-      try {
-        for await (const chunk of chat({
-          ...run.chatOptions,
-          middleware: [run.middleware],
-          stream: true,
-        })) {
-          if (chunk.type === 'TEXT_MESSAGE_CONTENT') {
-            run.state.streamedText += chunk.delta
-          }
-          if (chunk.type === 'RUN_FINISHED' && chunk.metadata?.tanstack?.loopStopped === true) {
-            run.state.loopStopped = true
-          }
-          if (chunk.type === 'RUN_ERROR') {
-            const cause = run.state.capturedError ?? new Error(chunk.message)
-            runError = wrapError(cause, run.provider, run.abortController.signal)
-            continue
-          }
-
-          yield chunk
-        }
-
-        if (runError !== undefined) {
-          hasSettled = true
-          reject(runError)
-          throw runError
-        }
-
-        hasSettled = true
-        resolve(run.toResult())
-      } catch (error) {
-        const wrapped = wrapError(error, run.provider, run.abortController.signal)
-        if (!hasSettled) {
-          hasSettled = true
-          reject(wrapped)
-        }
-        throw wrapped
-      } finally {
-        run.cleanupAbort()
-
-        /** Abort and settle when the consumer exits iteration early via break/return */
-        if (!hasSettled) {
-          run.state.wasAborted = true
-          run.abortController.abort()
-          resolve(run.toResult())
-        }
-      }
-    }
-
-    return new AiStream(iterate(), run.abortController, result)
+    return new AiStream(chunks, run.abortController, tracedDone)
   }
 
   /** Validates options and prepares TanStack chat config, abort link, and collector middleware. */
@@ -202,27 +171,16 @@ export class ChatRunner {
       options.timeoutMs !== undefined ? AbortSignal.timeout(options.timeoutMs) : undefined,
     ].filter((signal): signal is AbortSignal => signal !== undefined)
 
-    let cleanupAbort = () => {}
-    if (signals.length > 0) {
-      const linked = signals.length === 1 ? signals[0] : AbortSignal.any(signals)
-      const onAbort = () => abortController.abort(linked.reason)
-      if (linked.aborted) {
-        onAbort()
-      }
-      if (!linked.aborted) {
-        linked.addEventListener('abort', onAbort, { once: true })
-        cleanupAbort = () => linked.removeEventListener('abort', onAbort)
-      }
-    }
+    const linked = signals.length > 0 ? AbortSignal.any(signals) : undefined
+    const abortListener = linked
+      ? addAbortListener(linked, () => abortController.abort(linked.reason))
+      : undefined
 
     const state = {
       text: '',
-      streamedText: '',
       steps: 0,
       finishReason: null as string | null,
-      loopStopped: false,
       wasAborted: false,
-      capturedError: undefined as unknown,
       usage: undefined as TokenUsage | undefined,
     }
 
@@ -247,9 +205,6 @@ export class ChatRunner {
       onAbort: () => {
         state.wasAborted = true
       },
-      onError: (_ctx, info) => {
-        state.capturedError = info.error
-      },
     }
 
     const modelOptions: Record<string, unknown> = {}
@@ -271,12 +226,11 @@ export class ChatRunner {
       status: state.wasAborted ? 'aborted' : 'completed',
       runId,
       threadId,
-      text: state.text || state.streamedText,
+      text: state.text,
       output: undefined,
       usage: state.usage ?? { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
       steps: state.steps,
       finishReason: state.finishReason,
-      loopStopped: state.loopStopped,
       provider,
       model,
     })
@@ -287,7 +241,8 @@ export class ChatRunner {
       provider,
       model,
       abortController,
-      cleanupAbort,
+      isAborted: () => abortController.signal.aborted || Boolean(linked?.aborted),
+      dispose: () => abortListener?.[Symbol.dispose](),
       state,
       middleware,
       chatOptions,
@@ -296,8 +251,8 @@ export class ChatRunner {
   }
 
   /** Wraps provider errors in E_AI_PROVIDER_ERROR while preserving AbortError unchanged. */
-  #wrapError(error: unknown, provider: string, signal: AbortSignal): unknown {
-    if (signal.aborted) {
+  #wrapError(error: unknown, provider: string, aborted: boolean): unknown {
+    if (aborted) {
       return error
     }
 

@@ -23,7 +23,6 @@ export interface AgentResult<Output = unknown> {
   usage: TokenUsage
   steps: number
   finishReason: string | null
-  loopStopped: boolean
   provider: string
   model: string
 }

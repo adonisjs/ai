@@ -38,7 +38,6 @@ test.group('ChatRunner | run', () => {
     )
     assert.equal(result.steps, 1)
     assert.equal(result.finishReason, 'stop')
-    assert.isFalse(result.loopStopped)
     assert.equal(result.provider, 'fake')
     assert.equal(result.model, 'test-model')
   })
@@ -129,6 +128,24 @@ test.group('ChatRunner | run', () => {
     }
   })
 
+  test('abort slow runs when timeoutMs expires', async ({ assert }) => {
+    const adapter = fakeText({ model: 'slow-model' })
+    adapter.setResponses([
+      async () => {
+        await new Promise((resolve) => setTimeout(resolve, 150))
+        return { text: 'Too late' }
+      },
+    ])
+    const runner = new ChatRunner(adapter)
+
+    const result = await runner.run({
+      messages: [{ role: 'user', content: 'Take your time' }],
+      timeoutMs: 25,
+    })
+
+    assert.equal(result.status, 'aborted')
+  })
+
   test('reject invalid options with InvalidArgumentsException', async ({ assert }) => {
     const adapter = fakeText({ model: 'test-model' })
     const runner = new ChatRunner(adapter)
@@ -145,7 +162,7 @@ test.group('ChatRunner | run', () => {
 })
 
 test.group('ChatRunner | stream', () => {
-  test('stream raw TanStack StreamChunks and resolve .result to AgentResult', async ({
+  test('stream raw TanStack StreamChunks and resolve .result() to AgentResult', async ({
     assert,
   }) => {
     const adapter = fakeText({ model: 'stream-model' })
@@ -173,7 +190,7 @@ test.group('ChatRunner | stream', () => {
       .filter((chunk) => chunk.type === 'TEXT_MESSAGE_CONTENT')
       .map((chunk) => chunk.delta)
       .join('')
-    const result = await stream.result
+    const result = await stream.result()
 
     assert.equal(thinkingText, 'Let me think')
     assert.equal(visibleText, 'Streaming hello world')
@@ -184,12 +201,11 @@ test.group('ChatRunner | stream', () => {
     assert.equal(result.text, 'Streaming hello world')
     assert.equal(result.steps, 1)
     assert.equal(result.finishReason, 'stop')
-    assert.isFalse(result.loopStopped)
     assert.equal(result.provider, 'fake')
     assert.equal(result.model, 'stream-model')
   })
 
-  test('drain the stream when awaiting .result without iterating', async ({ assert }) => {
+  test('drain the stream when awaiting .result() without iterating', async ({ assert }) => {
     const adapter = fakeText({ model: 'stream-model' })
     adapter.setResponses([{ text: 'Drained automatically' }])
     const runner = new ChatRunner(adapter)
@@ -198,37 +214,16 @@ test.group('ChatRunner | stream', () => {
       messages: [{ role: 'user', content: 'Drain me' }],
     })
 
-    const result = await stream.result
+    const result = await stream.result()
 
     assert.equal(result.status, 'completed')
     assert.equal(result.text, 'Drained automatically')
     assert.equal(result.steps, 1)
   })
 
-  test('allow reading .result before iterating the stream', async ({ assert }) => {
-    const adapter = fakeText({ model: 'stream-model' })
-    adapter.setResponses([{ text: 'Ordered read' }])
-    const runner = new ChatRunner(adapter)
-
-    const stream = runner.stream({
-      messages: [{ role: 'user', content: 'Read result first' }],
-    })
-
-    const resultPromise = stream.result
-    let collected = ''
-    for await (const chunk of stream) {
-      if (chunk.type === 'TEXT_MESSAGE_CONTENT') {
-        collected += chunk.delta
-      }
-    }
-
-    const result = await resultPromise
-
-    assert.equal(collected, 'Ordered read')
-    assert.equal(result.text, 'Ordered read')
-  })
-
-  test('return a Web SSE Response from .toSseResponse() and settle .result', async ({ assert }) => {
+  test('return a Web SSE Response from .toSseResponse() and settle .result()', async ({
+    assert,
+  }) => {
     const adapter = fakeText({ model: 'sse-model' })
     adapter.setResponses([{ text: 'Hello SSE world' }])
     const runner = new ChatRunner(adapter)
@@ -239,6 +234,7 @@ test.group('ChatRunner | stream', () => {
     })
 
     const response = stream.toSseResponse({ headers: { 'X-Adonis-Ai': '1' } })
+    const resultPromise = stream.result()
 
     assert.instanceOf(response, Response)
     assert.equal(response.status, 200)
@@ -246,7 +242,7 @@ test.group('ChatRunner | stream', () => {
     assert.equal(response.headers.get('x-adonis-ai'), '1')
 
     const body = await response.text()
-    const result = await stream.result
+    const result = await resultPromise
 
     assert.include(body, 'data: ')
     assert.include(body, '"type":"TEXT_MESSAGE_CONTENT"')
@@ -273,13 +269,13 @@ test.group('ChatRunner | stream', () => {
       }
     }
 
-    const result = await stream.result
+    const result = await stream.result()
 
     assert.isAtLeast(received.length, 1)
     assert.equal(result.status, 'aborted')
   })
 
-  test('reject iteration and .result with E_AI_PROVIDER_ERROR on stream failure', async ({
+  test('yield RUN_ERROR chunk and reject .result() with E_AI_PROVIDER_ERROR on stream failure', async ({
     assert,
   }) => {
     assert.plan(4)
@@ -293,13 +289,15 @@ test.group('ChatRunner | stream', () => {
       provider: 'gemini',
     })
 
-    const resultPromise = stream.result
+    const chunks: StreamChunk[] = []
+    for await (const chunk of stream) {
+      chunks.push(chunk)
+    }
+
+    assert.isTrue(chunks.some((chunk) => chunk.type === 'RUN_ERROR'))
 
     try {
-      const collected: StreamChunk[] = []
-      for await (const chunk of stream) {
-        collected.push(chunk)
-      }
+      await stream.result()
     } catch (error) {
       assert.instanceOf(error, errors.E_AI_PROVIDER_ERROR)
       assert.equal(
@@ -308,11 +306,6 @@ test.group('ChatRunner | stream', () => {
       )
       assert.equal(((error as Error).cause as Error).message, 'Provider 503 unavailable')
     }
-
-    await assert.rejects(
-      () => resultPromise,
-      'Unable to complete AI request using the "gemini" provider'
-    )
   })
 
   test('throw RuntimeException when consuming an AiStream more than once', async ({ assert }) => {
@@ -418,7 +411,7 @@ test.group('Tracing channels', () => {
       runId: 'run-trace-2',
     })
 
-    await stream.result
+    await stream.result()
 
     assert.deepEqual(events, ['start', 'asyncEnd'])
     assert.equal(capturedData?.operation, 'chat')

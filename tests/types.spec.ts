@@ -47,19 +47,19 @@ test.group('Public types', () => {
       usage: TokenUsage
       steps: number
       finishReason: string | null
-      loopStopped: boolean
       provider: string
       model: string
     }>()
   })
 
-  test('expose AiStream as AsyncIterable<StreamChunk> with typed result, SSE response, and abort', ({
+  test('expose AiStream as AsyncIterable<StreamChunk> with typed result(), SSE response, and abort', ({
     expectTypeOf,
   }) => {
     type SummaryStream = AiStream<{ summary: string }>
 
     expectTypeOf<SummaryStream>().toExtend<AsyncIterable<StreamChunk>>()
-    expectTypeOf<SummaryStream['result']>().toEqualTypeOf<
+    expectTypeOf<SummaryStream['result']>().parameters.toEqualTypeOf<[]>()
+    expectTypeOf<SummaryStream['result']>().returns.toEqualTypeOf<
       Promise<AgentResult<{ summary: string }>>
     >()
     expectTypeOf<SummaryStream['toSseResponse']>().parameters.toEqualTypeOf<[init?: ResponseInit]>()
